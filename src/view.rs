@@ -1,0 +1,847 @@
+//! The ratatui view: topology graph on top, the selected node's detail and its logs below.
+//! Enter on a log line (or on a node, for its latest warning or error) swaps the logs pane for
+//! that record's trace: every span and event sharing its trace ID, in order.
+//!
+//! Three views share the screen and follow one cursor, the selected node:
+//! - graph: every node (scope: everything),
+//! - detail: the selected node's aggregates and edges (zoom: one node),
+//! - logs / trace: the selected node's records, or one trace (form: raw).
+//!
+//! Below 100×30 one view shows at a time and Tab moves to the next.
+
+use std::{collections::HashMap, sync::Arc, time::Instant};
+
+use chrono::Local;
+use ratatui::{
+    Frame,
+    buffer::Buffer,
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph, Sparkline},
+};
+use tracing::Level;
+
+use crate::store::{ERRORS, Edge, Flow, HISTORY_SECS, Health, Kind, LINES, Node, Record, WARNS};
+
+use crate::palette::{ACCENT, ERROR as ERR, HIGHLIGHT as HILITE, MUTED as DIM, OK, WARN};
+
+/// Width and height below which one view shows at a time.
+const SMALL_W: u16 = 100;
+const SMALL_H: u16 = 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Focus {
+    Graph,
+    Logs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pane {
+    Graph,
+    Detail,
+    Logs,
+}
+
+struct Snapshot {
+    app: String,
+    columns: Vec<String>,
+    nodes: Vec<Node>,
+    edges: Vec<Edge>,
+    records: Vec<Arc<Record>>,
+    now: u64,
+    dropped: u64,
+    taken: Instant,
+}
+
+pub struct FlowView {
+    flow: Flow,
+    selected: usize,
+    focus: Focus,
+    scope_all: bool,
+    min_level: Level,
+    show_spans: bool,
+    edges_all: bool,
+    paused: Option<Snapshot>,
+    /// Whether `paused` holds a snapshot. `render` takes it out while drawing.
+    pause_state: bool,
+    /// Selected log record by sequence number. `None` follows the newest.
+    log_cursor: Option<u64>,
+    trace: Option<Arc<str>>,
+    trace_cursor: usize,
+    small_pane: Pane,
+}
+
+impl FlowView {
+    pub fn new(flow: Flow) -> Self {
+        Self {
+            flow,
+            selected: 0,
+            focus: Focus::Graph,
+            scope_all: false,
+            min_level: Level::TRACE,
+            show_spans: false,
+            edges_all: true,
+            paused: None,
+            pause_state: false,
+            log_cursor: None,
+            trace: None,
+            trace_cursor: 0,
+            small_pane: Pane::Graph,
+        }
+    }
+
+    fn fresh(&self) -> Snapshot {
+        let g = self.flow.lock();
+        Snapshot {
+            app: g.app.clone(),
+            columns: g.columns.clone(),
+            nodes: g.nodes.clone(),
+            edges: g.edges.clone(),
+            records: g.records.iter().cloned().collect(),
+            now: g.now_sec(),
+            dropped: g.dropped,
+            taken: Instant::now(),
+        }
+    }
+
+    fn with_snapshot<T>(&self, f: impl FnOnce(&Snapshot) -> T) -> T {
+        match &self.paused {
+            Some(s) => f(s),
+            None => f(&self.fresh()),
+        }
+    }
+
+    /// Handle a key. Returns false when the view doesn't use it (Esc with nothing to back out
+    /// of, `q`, anything unbound), so the host app can close the view or act on it.
+    pub fn handle_key(&mut self, key: KeyEvent) -> bool {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return false;
+        }
+        let (dx, dy): (i32, i32) = match key.code {
+            KeyCode::Left | KeyCode::Char('h') => (-1, 0),
+            KeyCode::Right | KeyCode::Char('i') | KeyCode::Char('l') => (1, 0),
+            KeyCode::Down | KeyCode::Char('n') | KeyCode::Char('j') => (0, 1),
+            KeyCode::Up | KeyCode::Char('e') | KeyCode::Char('k') => (0, -1),
+            KeyCode::PageDown => (0, 20),
+            KeyCode::PageUp => (0, -20),
+            _ => (0, 0),
+        };
+        if dx != 0 || dy != 0 {
+            match (self.focus, self.trace.is_some()) {
+                (Focus::Logs, true) if dy != 0 => {
+                    self.trace_cursor = (self.trace_cursor as i64 + i64::from(dy)).max(0) as usize;
+                }
+                (Focus::Logs, false) if dy != 0 => self.move_log_cursor(dy),
+                _ => self.move_node(dx, dy.signum()),
+            }
+            return true;
+        }
+        match key.code {
+            KeyCode::Tab => {
+                self.focus = match self.focus {
+                    Focus::Graph => Focus::Logs,
+                    Focus::Logs => Focus::Graph,
+                };
+                self.small_pane = match self.small_pane {
+                    Pane::Graph => Pane::Detail,
+                    Pane::Detail => Pane::Logs,
+                    Pane::Logs => Pane::Graph,
+                };
+                tracing::debug!(focus = ?self.focus, small_pane = ?self.small_pane, "focus moved");
+            }
+            KeyCode::Enter => self.enter(),
+            KeyCode::Esc => {
+                if self.trace.take().is_some() {
+                    tracing::debug!("trace closed, back to logs");
+                } else if self.focus == Focus::Logs {
+                    self.focus = Focus::Graph;
+                } else {
+                    return false;
+                }
+            }
+            KeyCode::Char('a') => {
+                self.scope_all = !self.scope_all;
+                self.log_cursor = None;
+                tracing::debug!(scope_all = self.scope_all, "log scope toggled");
+            }
+            KeyCode::Char('f') => {
+                self.min_level = match self.min_level {
+                    Level::TRACE => Level::DEBUG,
+                    Level::DEBUG => Level::INFO,
+                    Level::INFO => Level::WARN,
+                    Level::WARN => Level::ERROR,
+                    _ => Level::TRACE,
+                };
+                self.log_cursor = None;
+                tracing::debug!(min_level = %self.min_level, "log level filter changed");
+            }
+            KeyCode::Char('s') => {
+                self.show_spans = !self.show_spans;
+                self.log_cursor = None;
+            }
+            KeyCode::Char('x') => self.edges_all = !self.edges_all,
+            KeyCode::Char('g') | KeyCode::Home => {
+                self.log_cursor = self.with_snapshot(|s| self.filtered(s).first().map(|r| r.seq));
+                self.trace_cursor = 0;
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                self.log_cursor = None;
+                self.trace_cursor = usize::MAX;
+            }
+            KeyCode::Char(' ') => {
+                self.paused = match self.paused.take() {
+                    Some(_) => None,
+                    None => Some(self.fresh()),
+                };
+                self.pause_state = self.paused.is_some();
+                tracing::debug!(paused = self.pause_state, "pause toggled");
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn move_node(&mut self, dx: i32, dy: i32) {
+        let target = self.with_snapshot(|s| {
+            let cols = columns_with_nodes(s);
+            let Some(ci) = cols.iter().position(|(_, ns)| ns.contains(&self.selected)) else {
+                return cols.first().and_then(|(_, ns)| ns.first().copied());
+            };
+            let row = cols[ci].1.iter().position(|&n| n == self.selected).unwrap_or(0);
+            if dx != 0 {
+                let nc = (ci as i32 + dx).clamp(0, cols.len() as i32 - 1) as usize;
+                let ns = &cols[nc].1;
+                ns.get(row.min(ns.len() - 1)).copied()
+            } else {
+                let ns = &cols[ci].1;
+                let nr = (row as i32 + dy).clamp(0, ns.len() as i32 - 1) as usize;
+                ns.get(nr).copied()
+            }
+        });
+        if let Some(t) = target {
+            if t != self.selected {
+                self.selected = t;
+                self.log_cursor = None;
+            }
+        }
+    }
+
+    fn move_log_cursor(&mut self, dy: i32) {
+        let next = self.with_snapshot(|s| {
+            let rows = self.filtered(s);
+            if rows.is_empty() {
+                return None;
+            }
+            let cur = match self.log_cursor {
+                Some(seq) => rows.partition_point(|r| r.seq < seq).min(rows.len() - 1),
+                None => rows.len() - 1,
+            };
+            let n = (cur as i64 + i64::from(dy)).clamp(0, rows.len() as i64 - 1) as usize;
+            // Moving onto the newest line goes back to following.
+            if n == rows.len() - 1 { None } else { Some(rows[n].seq) }
+        });
+        self.log_cursor = next;
+    }
+
+    fn enter(&mut self) {
+        if let Some(t) = self.trace.clone() {
+            // Enter on a trace entry selects that entry's node, so the graph and detail follow.
+            let node = self.with_snapshot(|s| {
+                let entries = trace_entries(s, &t);
+                entries.get(self.trace_cursor.min(entries.len().saturating_sub(1))).map(|r| r.node)
+            });
+            if let Some(n) = node {
+                self.selected = n;
+            }
+            return;
+        }
+        let pick = self.with_snapshot(|s| match self.focus {
+            Focus::Logs => {
+                let rows = self.filtered(s);
+                let r = match self.log_cursor {
+                    Some(seq) => rows.iter().find(|r| r.seq == seq),
+                    None => rows.last(),
+                };
+                r.and_then(|r| r.trace.clone()).map(|t| (t, "selected log line"))
+            }
+            Focus::Graph => {
+                let mine = || s.records.iter().rev().filter(|r| r.node == self.selected && r.trace.is_some());
+                mine()
+                    .find(|r| r.kind == Kind::Event && r.level <= Level::WARN)
+                    .map(|r| (r.trace.clone().expect("filtered"), "latest warning or error on node"))
+                    .or_else(|| mine().next().map(|r| (r.trace.clone().expect("filtered"), "latest record on node")))
+            }
+        });
+        match pick {
+            Some((t, why)) => {
+                tracing::debug!(trace_id = %t, chose = why, "opening trace");
+                self.trace = Some(t);
+                self.trace_cursor = 0;
+                self.focus = Focus::Logs;
+                self.small_pane = Pane::Logs;
+            }
+            None => tracing::debug!(focus = ?self.focus, "no trace to open: the record has no trace ID"),
+        }
+    }
+
+    fn filtered(&self, s: &Snapshot) -> Vec<Arc<Record>> {
+        s.records
+            .iter()
+            .filter(|r| self.scope_all || r.node == self.selected)
+            .filter(|r| r.level <= self.min_level)
+            .filter(|r| self.show_spans || r.kind == Kind::Event)
+            .cloned()
+            .collect()
+    }
+
+    pub fn render(&mut self, frame: &mut Frame, area: Rect) {
+        let snap = match self.paused.take() {
+            Some(s) => s,
+            None => self.fresh(),
+        };
+        if snap.nodes.get(self.selected).is_none() {
+            self.selected = 0;
+        }
+        let [header, body, footer] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)]).areas(area);
+        frame.render_widget(Clear, area);
+        self.render_header(frame, header, &snap);
+
+        if area.width < SMALL_W || area.height < SMALL_H {
+            match self.small_pane {
+                Pane::Graph => self.render_graph(frame.buffer_mut(), body, &snap),
+                Pane::Detail => self.render_detail(frame, body, &snap),
+                Pane::Logs => self.render_logs(frame, body, &snap),
+            }
+        } else {
+            let [top, bottom] =
+                Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(body);
+            let [left, right] =
+                Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)]).areas(bottom);
+            self.render_graph(frame.buffer_mut(), top, &snap);
+            self.render_detail(frame, left, &snap);
+            self.render_logs(frame, right, &snap);
+        }
+        self.render_footer(frame, footer);
+        // The paused snapshot was taken out above so the panes could borrow `self` mutably.
+        if self.pause_state {
+            self.paused = Some(snap);
+        }
+    }
+
+    fn render_header(&self, frame: &mut Frame, area: Rect, s: &Snapshot) {
+        let (mut ok, mut w, mut e) = (0, 0, 0);
+        for n in &s.nodes {
+            match n.health(s.now) {
+                Health::Ok => ok += 1,
+                Health::Warn => w += 1,
+                Health::Error => e += 1,
+                Health::Idle => {}
+            }
+        }
+        let sep = || Span::styled(" │ ", Style::new().fg(DIM));
+        let mut spans = vec![
+            Span::styled(" ◈ flowmap", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            sep(),
+            Span::raw(s.app.clone()),
+            sep(),
+            Span::styled(format!("✔ {ok} "), Style::new().fg(OK)),
+            Span::styled(format!("▲ {w} "), Style::new().fg(WARN)),
+            Span::styled(format!("✖ {e}"), Style::new().fg(ERR)),
+            sep(),
+            Span::raw(format!("{} nodes  {} edges", s.nodes.len(), s.edges.len())),
+            sep(),
+            Span::raw(format!("{} records", s.records.len())),
+        ];
+        if s.dropped > 0 {
+            spans.push(Span::styled(format!(" ({} rotated out)", s.dropped), Style::new().fg(DIM)));
+        }
+        spans.push(sep());
+        spans.push(Span::raw(Local::now().format("%H:%M:%S").to_string()));
+        if self.pause_state {
+            spans.push(sep());
+            spans.push(Span::styled(
+                format!("PAUSED {}s ago", s.taken.elapsed().as_secs()),
+                Style::new().fg(crate::palette::BG).bg(WARN),
+            ));
+        }
+        frame.render_widget(Line::from(spans), area);
+    }
+
+    fn render_footer(&self, frame: &mut Frame, area: Rect) {
+        let key = |k: &str| Span::styled(format!(" {k} "), Style::new().fg(crate::palette::BG).bg(crate::palette::SUBTLE));
+        let lbl = |t: String| Span::raw(format!(" {t}  "));
+        let level = if self.min_level == Level::TRACE { "all".to_string() } else { format!("≥{}", self.min_level) };
+        let spans = vec![
+            key("←↓↑→"),
+            lbl("select".into()),
+            key("Tab"),
+            lbl(format!("focus:{}", if self.focus == Focus::Graph { "graph" } else { "logs" })),
+            key("⏎"),
+            lbl("trace".into()),
+            key("a"),
+            lbl(format!("logs:{}", if self.scope_all { "all" } else { "selected" })),
+            key("f"),
+            lbl(format!("level:{level}")),
+            key("s"),
+            lbl(format!("spans:{}", if self.show_spans { "on" } else { "off" })),
+            key("x"),
+            lbl(format!("edges:{}", if self.edges_all { "all" } else { "selected" })),
+            key("space"),
+            lbl(if self.pause_state { "resume".into() } else { "pause".into() }),
+            key("Esc"),
+            lbl("back".into()),
+        ];
+        frame.render_widget(Line::from(spans), area);
+    }
+
+    fn render_graph(&self, buf: &mut Buffer, area: Rect, s: &Snapshot) {
+        let cols = columns_with_nodes(s);
+        if cols.is_empty() || area.width < 10 || area.height < 5 {
+            Paragraph::new("no telemetry yet").style(Style::new().fg(DIM)).render_into(area, buf);
+            return;
+        }
+        let n = cols.len() as u16;
+        let mut gap: u16 = 5;
+        while gap > 1 && (area.width.saturating_sub(gap * (n - 1))) / n < 14 {
+            gap -= 1;
+        }
+        let cw = (area.width.saturating_sub(gap * (n - 1)) / n).max(6);
+
+        // Column frames and node boxes.
+        let mut col_rects = Vec::with_capacity(cols.len());
+        // Whether a column leaves an empty row between boxes, which skip edges can cross in.
+        let mut spaced = Vec::with_capacity(cols.len());
+        let mut boxes: HashMap<usize, (Rect, usize)> = HashMap::new();
+        let mut hidden: Vec<(Rect, usize)> = Vec::new();
+        for (ci, (c, ns)) in cols.iter().enumerate() {
+            let r = Rect { x: area.x + ci as u16 * (cw + gap), y: area.y, width: cw, height: area.height };
+            col_rects.push(r);
+            let avail = r.height.saturating_sub(2);
+            let k = ns.len() as u16;
+            let spacing: u16 = if k * 4 <= avail + 1 { 1 } else { 0 };
+            let fits = ((avail + spacing) / (3 + spacing)).max(1) as usize;
+            spaced.push(spacing == 1);
+            let sel_row = ns.iter().position(|&x| x == self.selected);
+            let offset = match sel_row {
+                Some(row) if row >= fits => row + 1 - fits,
+                _ => 0,
+            };
+            for (row, &node) in ns.iter().enumerate().skip(offset).take(fits) {
+                let y = r.y + 1 + (row - offset) as u16 * (3 + spacing);
+                let b = Rect { x: r.x + 2, y, width: cw.saturating_sub(4).max(4), height: 3 };
+                boxes.insert(node, (b, ci));
+            }
+            if ns.len() > fits {
+                hidden.push((r, ns.len() - fits));
+            }
+            let worst = ns.iter().map(|&i| s.nodes[i].health(s.now)).max().unwrap_or(Health::Idle);
+            let (mark, color) = health_mark(worst);
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(DIM))
+                .title(Line::from(vec![
+                    Span::styled(format!(" {mark} "), Style::new().fg(color)),
+                    Span::styled(format!("{} ", s.columns[*c]), Style::new().fg(DIM)),
+                ]))
+                .render_into(r, buf);
+        }
+
+        // Edges, dim ones first so highlighted ones draw on top.
+        let mut order: Vec<(u8, usize)> = s
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| boxes.contains_key(&e.from) && boxes.contains_key(&e.to))
+            .filter_map(|(i, e)| {
+                let touches = e.from == self.selected || e.to == self.selected;
+                if !self.edges_all && !touches {
+                    return None;
+                }
+                let active = e.series.sum(s.now, 60, LINES) > 0;
+                Some((if touches { 2 } else if active { 1 } else { 0 }, i))
+            })
+            .collect();
+        order.sort();
+        // Lines first, arrowheads after, so a later edge's line can't paint over an earlier arrow.
+        let mut arrows: Vec<(u16, u16, &'static str, Style)> = Vec::new();
+        for (rank, i) in order {
+            let e = &s.edges[i];
+            let to_err = s.nodes[e.to].health(s.now) == Health::Error && e.series.sum(s.now, 60, LINES) > 0;
+            let style = match (rank, to_err) {
+                (_, true) => Style::new().fg(ERR),
+                (2, _) => Style::new().fg(HILITE).add_modifier(Modifier::BOLD),
+                (1, _) => Style::new().fg(ACCENT),
+                _ => Style::new().fg(DIM),
+            };
+            let (a, ca) = boxes[&e.from];
+            let (b, cb) = boxes[&e.to];
+            let (lo, hi) = (ca.min(cb), ca.max(cb));
+            let corridor = hi > lo + 1 && spaced[lo + 1..hi].iter().all(|&s| s);
+            arrows.push(draw_edge(buf, area, &col_rects, gap, i, (a, ca), (b, cb), corridor, style));
+        }
+        for (x, y, ch, style) in arrows {
+            put(buf, area, x, y, ch, style);
+        }
+
+        // Boxes last, over the edges.
+        for (&node, &(b, _)) in &boxes {
+            self.draw_node(buf, b, &s.nodes[node], node == self.selected, s.now);
+        }
+        for (r, more) in hidden {
+            let y = r.y + r.height.saturating_sub(2);
+            buf.set_string(r.x + 2, y, format!("+{more} more"), Style::new().fg(DIM));
+        }
+    }
+
+    fn draw_node(&self, buf: &mut Buffer, b: Rect, n: &Node, selected: bool, now: u64) {
+        let health = n.health(now);
+        let (mark, color) = health_mark(health);
+        let border = if selected {
+            Style::new().fg(crate::palette::FG_BRIGHT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(color)
+        };
+        let title_style = if selected {
+            Style::new().fg(crate::palette::BG).bg(color)
+        } else {
+            Style::new().fg(color)
+        };
+        Clear.render_into(b, buf);
+        let block = Block::new()
+            .borders(Borders::ALL)
+            .border_type(if selected { BorderType::Thick } else { BorderType::Plain })
+            .border_style(border)
+            .title(Span::styled(format!("{mark} {}", n.label), title_style));
+        let inner = block.inner(b);
+        block.render_into(b, buf);
+
+        let rate = n.series.sum(now, 10, LINES) as f64 / 10.0;
+        let w = n.series.sum(now, HISTORY_SECS, WARNS);
+        let e = n.series.sum(now, HISTORY_SECS, ERRORS);
+        let mut spans = vec![Span::styled(format!("{rate:.1}/s"), Style::new().fg(ACCENT))];
+        if w > 0 {
+            spans.push(Span::styled(format!(" ▲{w}"), Style::new().fg(WARN)));
+        }
+        if e > 0 {
+            spans.push(Span::styled(format!(" ✖{e}"), Style::new().fg(ERR)));
+        }
+        Line::from(spans).render_into(inner, buf);
+    }
+
+    fn render_detail(&self, frame: &mut Frame, area: Rect, s: &Snapshot) {
+        let Some(n) = s.nodes.get(self.selected) else { return };
+        let health = n.health(s.now);
+        let (mark, color) = health_mark(health);
+        let word = match health {
+            Health::Idle => "Idle",
+            Health::Ok => "Healthy",
+            Health::Warn => "Warning",
+            Health::Error => "Error",
+        };
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(if self.focus == Focus::Graph { color } else { DIM }))
+            .title(Line::from(vec![
+                Span::styled(format!(" {mark} {word} "), Style::new().fg(color)),
+                Span::styled(format!("{} ", n.label), Style::new().add_modifier(Modifier::BOLD)),
+                Span::styled(format!("· {} ", s.columns.get(n.column).cloned().unwrap_or_default()), Style::new().fg(DIM)),
+            ]));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let [text_area, spark_area] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(6)]).areas(inner);
+
+        let rate = n.series.sum(s.now, 10, LINES) as f64 / 10.0;
+        let w = n.series.sum(s.now, HISTORY_SECS, WARNS);
+        let e = n.series.sum(s.now, HISTORY_SECS, ERRORS);
+        let mut lines = vec![
+            Line::from(vec![
+                Span::raw(format!("lines {rate:.1}/s  ")),
+                Span::styled(format!("warn {w}  "), Style::new().fg(if w > 0 { WARN } else { DIM })),
+                Span::styled(format!("err {e}"), Style::new().fg(if e > 0 { ERR } else { DIM })),
+                Span::styled(format!(" (5m)  total {}", n.total), Style::new().fg(DIM)),
+            ]),
+            Line::styled(
+                match n.last_seen {
+                    Some(t) => format!("last seen {} ago", ago(t)),
+                    None => "never seen".into(),
+                },
+                Style::new().fg(DIM),
+            ),
+        ];
+        if !n.prefixes.is_empty() {
+            lines.push(Line::styled(format!("targets {}", n.prefixes.join(", ")), Style::new().fg(DIM)));
+        }
+        for ed in s.edges.iter().filter(|ed| ed.to == self.selected) {
+            lines.push(edge_line("in  ◂ ", &s.nodes[ed.from].label, ed, s.now));
+        }
+        for ed in s.edges.iter().filter(|ed| ed.from == self.selected) {
+            lines.push(edge_line("out ▸ ", &s.nodes[ed.to].label, ed, s.now));
+        }
+        let room = (text_area.height as usize).saturating_sub(lines.len());
+        let issues: Vec<_> = s
+            .records
+            .iter()
+            .rev()
+            .filter(|r| r.node == self.selected && r.kind == Kind::Event && r.level <= Level::WARN)
+            .take(room)
+            .collect();
+        for r in issues {
+            let c = if r.level == Level::ERROR { ERR } else { WARN };
+            lines.push(Line::from(vec![
+                Span::styled("⚑ ", Style::new().fg(c)),
+                Span::styled(format!("{:>4} ", ago(r.mono)), Style::new().fg(DIM)),
+                Span::styled(format!("{} ", r.message), Style::new().fg(c)),
+                Span::styled(r.fields.clone(), Style::new().fg(DIM)),
+            ]));
+        }
+        frame.render_widget(Paragraph::new(lines), text_area);
+
+        // Sparkline draws from the left and clips on the right, so keep only the newest points that fit.
+        let fit = usize::from(spark_area.width).min(60);
+        let l = n.series.last(s.now, fit, LINES);
+        let er = n.series.last(s.now, fit, ERRORS);
+        let [l1, l2, l3, l4] = Layout::vertical([Constraint::Length(1), Constraint::Length(2), Constraint::Length(1), Constraint::Length(2)]).areas(spark_area);
+        frame.render_widget(Line::styled(format!("lines/s 60s  peak {}", l.iter().max().unwrap_or(&0)), Style::new().fg(DIM)), l1);
+        frame.render_widget(Sparkline::default().data(&l).style(Style::new().fg(ACCENT)), l2);
+        frame.render_widget(Line::styled(format!("errors/s 60s  peak {}", er.iter().max().unwrap_or(&0)), Style::new().fg(DIM)), l3);
+        frame.render_widget(Sparkline::default().data(&er).style(Style::new().fg(ERR)), l4);
+    }
+
+    fn render_logs(&mut self, frame: &mut Frame, area: Rect, s: &Snapshot) {
+        let focused = self.focus == Focus::Logs;
+        let border = Style::new().fg(if focused { HILITE } else { DIM });
+        if let Some(t) = self.trace.clone() {
+            let entries = trace_entries(s, &t);
+            self.trace_cursor = self.trace_cursor.min(entries.len().saturating_sub(1));
+            let span_ms = match (entries.first(), entries.last()) {
+                (Some(a), Some(b)) => b.mono.duration_since(a.mono).as_millis(),
+                _ => 0,
+            };
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(border)
+                .title(format!(" Trace {t} · {} entries · {span_ms} ms ", entries.len()));
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            let start = entries.first().map(|r| r.mono);
+            let rows: Vec<Line> = window(entries.len(), self.trace_cursor, inner.height as usize)
+                .map(|i| {
+                    let r = &entries[i];
+                    let rel = start.map(|st| r.mono.duration_since(st).as_millis()).unwrap_or(0);
+                    let mut spans = vec![
+                        Span::styled(r.at.format("%H:%M:%S%.3f ").to_string(), Style::new().fg(DIM)),
+                        Span::styled(format!("+{rel:>5}ms "), Style::new().fg(DIM)),
+                        Span::raw("  ".repeat(r.depth as usize)),
+                    ];
+                    spans.extend(record_spans(r, &s.nodes[r.node].label));
+                    spans.push(Span::styled(format!("  {}", r.target), Style::new().fg(DIM)));
+                    let mut line = Line::from(spans);
+                    if i == self.trace_cursor && focused {
+                        line = line.style(Style::new().add_modifier(Modifier::REVERSED));
+                    }
+                    line
+                })
+                .collect();
+            frame.render_widget(Paragraph::new(rows), inner);
+            return;
+        }
+
+        let rows = self.filtered(s);
+        let scope = if self.scope_all { "all".to_string() } else { s.nodes.get(self.selected).map(|n| n.label.clone()).unwrap_or_default() };
+        let level = if self.min_level == Level::TRACE { String::new() } else { format!(" [≥{}]", self.min_level) };
+        let spans = if self.show_spans { "" } else { " [spans hidden]" };
+        let follow = if self.log_cursor.is_none() { " following" } else { "" };
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(border)
+            .title(format!(" Logs: {scope}{level}{spans} · {} lines{follow} ", rows.len()));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if rows.is_empty() {
+            return;
+        }
+        let cur = match self.log_cursor {
+            Some(seq) => rows.partition_point(|r| r.seq < seq).min(rows.len() - 1),
+            None => rows.len() - 1,
+        };
+        let lines: Vec<Line> = window(rows.len(), cur, inner.height as usize)
+            .map(|i| {
+                let r = &rows[i];
+                let mut spans = vec![Span::styled(r.at.format("%H:%M:%S ").to_string(), Style::new().fg(DIM))];
+                spans.extend(record_spans(r, &s.nodes[r.node].label));
+                let mut line = Line::from(spans);
+                if i == cur && focused {
+                    line = line.style(Style::new().add_modifier(Modifier::REVERSED));
+                }
+                line
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+}
+
+/// Columns in declared order, each with its node indices, skipping empty columns.
+fn columns_with_nodes(s: &Snapshot) -> Vec<(usize, Vec<usize>)> {
+    (0..s.columns.len())
+        .map(|c| (c, s.nodes.iter().enumerate().filter(|(_, n)| n.column == c).map(|(i, _)| i).collect::<Vec<_>>()))
+        .filter(|(_, ns)| !ns.is_empty())
+        .collect()
+}
+
+fn trace_entries(s: &Snapshot, t: &Arc<str>) -> Vec<Arc<Record>> {
+    s.records.iter().filter(|r| r.trace.as_deref() == Some(&**t)).cloned().collect()
+}
+
+/// Indices of a `height`-row window over `len` rows that keeps `cursor` visible, biased to the end.
+fn window(len: usize, cursor: usize, height: usize) -> std::ops::Range<usize> {
+    if len <= height {
+        return 0..len;
+    }
+    let start = cursor.saturating_sub(height.saturating_sub(1)).min(len - height);
+    start..start + height
+}
+
+fn health_mark(h: Health) -> (&'static str, Color) {
+    match h {
+        Health::Idle => ("·", DIM),
+        Health::Ok => ("✔", OK),
+        Health::Warn => ("▲", WARN),
+        Health::Error => ("✖", ERR),
+    }
+}
+
+fn level_style(l: Level) -> Style {
+    match l {
+        Level::ERROR => Style::new().fg(ERR),
+        Level::WARN => Style::new().fg(WARN),
+        Level::INFO => Style::new().fg(crate::palette::INFO),
+        Level::DEBUG => Style::new().fg(ACCENT),
+        _ => Style::new().fg(DIM),
+    }
+}
+
+fn record_spans(r: &Record, node: &str) -> Vec<Span<'static>> {
+    let mut v = vec![Span::styled(format!("{:<5} ", r.level), level_style(r.level)), Span::styled(format!("{node} "), Style::new().fg(DIM))];
+    match r.kind {
+        Kind::Event => {
+            let style = if r.level <= Level::WARN { level_style(r.level) } else { Style::new() };
+            v.push(Span::styled(format!("{} ", r.message), style));
+        }
+        Kind::SpanOpen => v.push(Span::styled(format!("▶ {} ", r.name), Style::new().fg(ACCENT))),
+        Kind::SpanClose { busy } => {
+            v.push(Span::styled(format!("◀ {} {:.1}ms ", r.name, busy.as_secs_f64() * 1000.0), Style::new().fg(ACCENT)))
+        }
+    }
+    if !r.fields.is_empty() {
+        v.push(Span::styled(r.fields.clone(), Style::new().fg(DIM)));
+    }
+    v
+}
+
+fn edge_line(prefix: &str, other: &str, e: &Edge, now: u64) -> Line<'static> {
+    let rate = e.series.sum(now, 60, LINES) as f64 / 60.0;
+    Line::from(vec![
+        Span::styled(prefix.to_string(), Style::new().fg(DIM)),
+        Span::styled(format!("{other} "), Style::new().fg(ACCENT)),
+        Span::raw(format!("{rate:.2}/s")),
+        Span::styled(format!("  total {}", e.total), Style::new().fg(DIM)),
+    ])
+}
+
+fn ago(t: Instant) -> String {
+    let s = t.elapsed().as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        _ => format!("{}h", s / 3600),
+    }
+}
+
+fn put(buf: &mut Buffer, clip: Rect, x: u16, y: u16, ch: &str, style: Style) {
+    if x >= clip.x && x < clip.right() && y >= clip.y && y < clip.bottom() {
+        buf[(x, y)].set_symbol(ch).set_style(style);
+    }
+}
+
+/// Route one edge: out of the source box's side, along a lane in the gap next to its column,
+/// then across to the destination box's side. An edge that skips columns crosses them in the
+/// empty row under the destination box (`corridor`), so it doesn't run through their boxes.
+/// Returns the arrowhead for the caller to draw last.
+#[allow(clippy::too_many_arguments)]
+fn draw_edge(
+    buf: &mut Buffer,
+    clip: Rect,
+    cols: &[Rect],
+    gap: u16,
+    idx: usize,
+    (a, ca): (Rect, usize),
+    (b, cb): (Rect, usize),
+    corridor: bool,
+    style: Style,
+) -> (u16, u16, &'static str, Style) {
+    let ay = a.y + 1;
+    let by = b.y + 1;
+    let hline = |buf: &mut Buffer, x0: u16, x1: u16, y: u16| {
+        for x in x0.min(x1)..=x0.max(x1) {
+            put(buf, clip, x, y, "·", style);
+        }
+    };
+    let vline = |buf: &mut Buffer, x: u16, y0: u16, y1: u16| {
+        for y in y0.min(y1)..=y0.max(y1) {
+            put(buf, clip, x, y, "┊", style);
+        }
+        put(buf, clip, x, y0, "·", style);
+        put(buf, clip, x, y1, "·", style);
+    };
+    let lane = (idx as u16) % gap.max(1);
+    // The empty row below the destination box, or above it at the bottom of the area.
+    let cy = if b.bottom() < clip.bottom().saturating_sub(1) { b.bottom() } else { b.y.saturating_sub(1) };
+    if ca < cb {
+        let x = cols[ca].right() + lane;
+        hline(buf, a.right(), x, ay);
+        if corridor {
+            let x2 = cols[cb - 1].right() + lane;
+            vline(buf, x, ay, cy);
+            hline(buf, x, x2, cy);
+            vline(buf, x2, cy, by);
+            hline(buf, x2, b.x.saturating_sub(1), by);
+        } else {
+            vline(buf, x, ay, by);
+            hline(buf, x, b.x.saturating_sub(1), by);
+        }
+        (b.x.saturating_sub(1), by, "▸", style)
+    } else if ca > cb {
+        let x = cols[ca].x.saturating_sub(1 + lane);
+        hline(buf, a.x.saturating_sub(1), x, ay);
+        if corridor {
+            let x2 = cols[cb + 1].x.saturating_sub(1 + lane);
+            vline(buf, x, ay, cy);
+            hline(buf, x, x2, cy);
+            vline(buf, x2, cy, by);
+            hline(buf, x2, b.right(), by);
+        } else {
+            vline(buf, x, ay, by);
+            hline(buf, x, b.right(), by);
+        }
+        (b.right(), by, "◂", style)
+    } else {
+        let x = a.right();
+        vline(buf, x, ay, by);
+        (x, by, "◂", style)
+    }
+}
+
+/// `Widget::render` by value, for widgets used once.
+trait RenderInto {
+    fn render_into(self, area: Rect, buf: &mut Buffer);
+}
+
+impl<W: ratatui::widgets::Widget> RenderInto for W {
+    fn render_into(self, area: Rect, buf: &mut Buffer) {
+        self.render(area, buf);
+    }
+}

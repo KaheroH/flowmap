@@ -1,0 +1,16 @@
+[package]
+name = "flowmap"
+version = "0.1.0"
+edition = "2024"
+description = "In-process topology and trace view for an app's own tracing telemetry"
+license = "MIT"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+ratatui = "0.30"
+tracing = "0.1"
+tracing-core = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["registry", "std", "fmt"] }
