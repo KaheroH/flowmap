@@ -94,3 +94,22 @@ mod skip {
         }
     }
 }
+
+#[test]
+fn draws_on_carnation_not_the_terminal_background() {
+    let topo = flowmap::Topology::new("demo").column("Input").node("ui", "UI loop", &["render::demo::app"]);
+    let (layer, flow) = flowmap::layer(&topo);
+    let sub = tracing_subscriber::registry().with(layer);
+    tracing::subscriber::with_default(sub, || demo::app::key());
+    let mut view = flowmap::FlowView::new(flow);
+    let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    term.draw(|f| view.render(f, f.area())).unwrap();
+    let buf = term.backend().buffer();
+    let reset = buf
+        .content
+        .iter()
+        .filter(|c| c.bg == ratatui::style::Color::Reset || c.fg == ratatui::style::Color::Reset)
+        .count();
+    assert_eq!(reset, 0, "every cell should carry an explicit colour");
+    assert_eq!(buf[(70, 20)].bg, flowmap::palette::BG);
+}

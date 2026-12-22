@@ -306,7 +306,7 @@ impl FlowView {
         }
         let [header, body, footer] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)]).areas(area);
-        frame.render_widget(Clear, area);
+        fill(area, frame.buffer_mut());
         self.render_header(frame, header, &snap);
 
         if area.width < SMALL_W || area.height < SMALL_H {
@@ -509,7 +509,7 @@ impl FlowView {
         } else {
             Style::new().fg(color)
         };
-        Clear.render_into(b, buf);
+        fill(b, buf);
         let block = Block::new()
             .borders(Borders::ALL)
             .border_type(if selected { BorderType::Thick } else { BorderType::Plain })
@@ -838,6 +838,13 @@ fn draw_edge(
 /// `Widget::render` by value, for widgets used once.
 trait RenderInto {
     fn render_into(self, area: Rect, buf: &mut Buffer);
+}
+
+/// Clear `area` to Carnation's background and foreground rather than the terminal's defaults, so
+/// the view looks the same whatever the host app or terminal draws underneath.
+fn fill(area: Rect, buf: &mut Buffer) {
+    Clear.render_into(area, buf);
+    Block::new().style(Style::new().bg(crate::palette::BG).fg(crate::palette::FG)).render_into(area, buf);
 }
 
 impl<W: ratatui::widgets::Widget> RenderInto for W {
