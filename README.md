@@ -17,6 +17,6 @@ let mut view = flowmap::FlowView::new(flow);
 
 Keys while the view has focus: arrows or h/n/e/i (and j/k/l) move, Tab switches graph/logs focus, Enter opens a trace, Esc backs out, `a` logs scope, `f` level filter, `s` spans, `x` edges, space pause, g/G top/bottom. Ctrl+anything passes through.
 
-`flowmap::palette` holds Carnation, the shared dark palette. The canonical copy is `themes/carnation.nix` in KaheroH/nixos.
+Colours come from the shared `palette` crate (KaheroH/palette), which loads the active theme from `~/.config/theme/palette.toml` and reloads it when it changes. Call `palette::watch()` once in the host app to turn on live reload. `flowmap::palette` re-exports its role functions. The old constants there are deprecated and stay on Carnation.
 
 Used by arrtui, dulive and forgelink.

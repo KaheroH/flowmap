@@ -1,43 +1,53 @@
-//! Carnation: the shared dark palette, from Sargent's "Carnation, Lily, Lily, Rose".
+//! Colours now come from the shared `palette` crate (KaheroH/palette), which loads the active
+//! theme from `~/.config/theme/palette.toml` and reloads it live.
 //!
-//! The canonical copy is `themes/carnation.nix` in the nixos repo. These values must match it.
-//! Names are base16 slots, plus the roles my TUIs use them for.
+//! The functions re-exported here read the live theme. The constants are Carnation's compiled-in
+//! values, kept so apps that still use them compile. They do not follow theme changes.
 
 use ratatui::style::Color;
 
-const fn hex(v: u32) -> Color {
-    Color::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+pub use ::palette::tui::*;
+
+use ::palette::{CARNATION_BASE16 as B, CARNATION_ROLES as R};
+
+macro_rules! deprecated_consts {
+    ($($name:ident = $value:expr, $use:literal;)*) => {
+        $(
+            #[deprecated(note = $use)]
+            pub const $name: Color = color($value);
+        )*
+    };
 }
 
-pub const BASE00: Color = hex(0x0d1412);
-pub const BASE01: Color = hex(0x162326);
-pub const BASE02: Color = hex(0x22343a);
-pub const BASE03: Color = hex(0x52646c);
-pub const BASE04: Color = hex(0x8a9aa3);
-pub const BASE05: Color = hex(0xd2c0c8);
-pub const BASE06: Color = hex(0xe2d6db);
-pub const BASE07: Color = hex(0xf0e8ea);
-pub const BASE08: Color = hex(0xd46673);
-pub const BASE09: Color = hex(0xe48d5d);
-pub const BASE0A: Color = hex(0xe4ad71);
-pub const BASE0B: Color = hex(0x458a72);
-pub const BASE0C: Color = hex(0x41897f);
-pub const BASE0D: Color = hex(0x537fb9);
-pub const BASE0E: Color = hex(0xa391c3);
-pub const BASE0F: Color = hex(0xae6591);
-pub const PINK: Color = hex(0xd87f9c);
-
-// Roles.
-pub const BG: Color = BASE00;
-pub const SURFACE: Color = BASE01;
-pub const SELECTION: Color = BASE02;
-pub const MUTED: Color = BASE03;
-pub const SUBTLE: Color = BASE04;
-pub const FG: Color = BASE05;
-pub const FG_BRIGHT: Color = BASE07;
-pub const OK: Color = BASE0B;
-pub const WARN: Color = BASE0A;
-pub const ERROR: Color = BASE08;
-pub const ACCENT: Color = BASE0E;
-pub const HIGHLIGHT: Color = PINK;
-pub const INFO: Color = BASE0D;
+deprecated_consts! {
+    BASE00 = B.base00, "use palette::tui::base(0x0)";
+    BASE01 = B.base01, "use palette::tui::base(0x1)";
+    BASE02 = B.base02, "use palette::tui::base(0x2)";
+    BASE03 = B.base03, "use palette::tui::base(0x3)";
+    BASE04 = B.base04, "use palette::tui::base(0x4)";
+    BASE05 = B.base05, "use palette::tui::base(0x5)";
+    BASE06 = B.base06, "use palette::tui::base(0x6)";
+    BASE07 = B.base07, "use palette::tui::base(0x7)";
+    BASE08 = B.base08, "use palette::tui::base(0x8)";
+    BASE09 = B.base09, "use palette::tui::base(0x9)";
+    BASE0A = B.base0A, "use palette::tui::base(0xA)";
+    BASE0B = B.base0B, "use palette::tui::base(0xB)";
+    BASE0C = B.base0C, "use palette::tui::base(0xC)";
+    BASE0D = B.base0D, "use palette::tui::base(0xD)";
+    BASE0E = B.base0E, "use palette::tui::base(0xE)";
+    BASE0F = B.base0F, "use palette::tui::base(0xF)";
+    PINK = R.highlight, "use palette::tui::extra(\"pink\")";
+    BG = R.bg, "use palette::tui::bg()";
+    SURFACE = R.surface, "use palette::tui::surface()";
+    SELECTION = R.selection, "use palette::tui::selection()";
+    MUTED = R.muted, "use palette::tui::muted()";
+    SUBTLE = R.subtle, "use palette::tui::subtle()";
+    FG = R.fg, "use palette::tui::fg()";
+    FG_BRIGHT = R.fg_bright, "use palette::tui::fg_bright()";
+    OK = R.ok, "use palette::tui::ok()";
+    WARN = R.warn, "use palette::tui::warn()";
+    ERROR = R.error, "use palette::tui::error()";
+    ACCENT = R.accent, "use palette::tui::accent()";
+    HIGHLIGHT = R.highlight, "use palette::tui::highlight()";
+    INFO = R.info, "use palette::tui::info()";
+}

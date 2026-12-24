@@ -25,7 +25,7 @@ use tracing::Level;
 
 use crate::store::{ERRORS, Edge, Flow, HISTORY_SECS, Health, Kind, LINES, Node, Record, WARNS};
 
-use crate::palette::{ACCENT, ERROR as ERR, HIGHLIGHT as HILITE, MUTED as DIM, OK, WARN};
+use ::palette::tui as p;
 
 /// Width and height below which one view shows at a time.
 const SMALL_W: u16 = 100;
@@ -341,22 +341,22 @@ impl FlowView {
                 Health::Idle => {}
             }
         }
-        let sep = || Span::styled(" │ ", Style::new().fg(DIM));
+        let sep = || Span::styled(" │ ", Style::new().fg(p::muted()));
         let mut spans = vec![
-            Span::styled(" ◈ flowmap", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(" ◈ flowmap", Style::new().fg(p::accent()).add_modifier(Modifier::BOLD)),
             sep(),
             Span::raw(s.app.clone()),
             sep(),
-            Span::styled(format!("✔ {ok} "), Style::new().fg(OK)),
-            Span::styled(format!("▲ {w} "), Style::new().fg(WARN)),
-            Span::styled(format!("✖ {e}"), Style::new().fg(ERR)),
+            Span::styled(format!("✔ {ok} "), Style::new().fg(p::ok())),
+            Span::styled(format!("▲ {w} "), Style::new().fg(p::warn())),
+            Span::styled(format!("✖ {e}"), Style::new().fg(p::error())),
             sep(),
             Span::raw(format!("{} nodes  {} edges", s.nodes.len(), s.edges.len())),
             sep(),
             Span::raw(format!("{} records", s.records.len())),
         ];
         if s.dropped > 0 {
-            spans.push(Span::styled(format!(" ({} rotated out)", s.dropped), Style::new().fg(DIM)));
+            spans.push(Span::styled(format!(" ({} rotated out)", s.dropped), Style::new().fg(p::muted())));
         }
         spans.push(sep());
         spans.push(Span::raw(Local::now().format("%H:%M:%S").to_string()));
@@ -364,14 +364,14 @@ impl FlowView {
             spans.push(sep());
             spans.push(Span::styled(
                 format!("PAUSED {}s ago", s.taken.elapsed().as_secs()),
-                Style::new().fg(crate::palette::BG).bg(WARN),
+                Style::new().fg(p::bg()).bg(p::warn()),
             ));
         }
         frame.render_widget(Line::from(spans), area);
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
-        let key = |k: &str| Span::styled(format!(" {k} "), Style::new().fg(crate::palette::BG).bg(crate::palette::SUBTLE));
+        let key = |k: &str| Span::styled(format!(" {k} "), Style::new().fg(p::bg()).bg(p::subtle()));
         let lbl = |t: String| Span::raw(format!(" {t}  "));
         let level = if self.min_level == Level::TRACE { "all".to_string() } else { format!("≥{}", self.min_level) };
         let spans = vec![
@@ -400,7 +400,7 @@ impl FlowView {
     fn render_graph(&self, buf: &mut Buffer, area: Rect, s: &Snapshot) {
         let cols = columns_with_nodes(s);
         if cols.is_empty() || area.width < 10 || area.height < 5 {
-            Paragraph::new("no telemetry yet").style(Style::new().fg(DIM)).render_into(area, buf);
+            Paragraph::new("no telemetry yet").style(Style::new().fg(p::muted())).render_into(area, buf);
             return;
         }
         let n = cols.len() as u16;
@@ -441,10 +441,10 @@ impl FlowView {
             let (mark, color) = health_mark(worst);
             Block::bordered()
                 .border_type(BorderType::Rounded)
-                .border_style(Style::new().fg(DIM))
+                .border_style(Style::new().fg(p::muted()))
                 .title(Line::from(vec![
                     Span::styled(format!(" {mark} "), Style::new().fg(color)),
-                    Span::styled(format!("{} ", s.columns[*c]), Style::new().fg(DIM)),
+                    Span::styled(format!("{} ", s.columns[*c]), Style::new().fg(p::muted())),
                 ]))
                 .render_into(r, buf);
         }
@@ -471,10 +471,10 @@ impl FlowView {
             let e = &s.edges[i];
             let to_err = s.nodes[e.to].health(s.now) == Health::Error && e.series.sum(s.now, 60, LINES) > 0;
             let style = match (rank, to_err) {
-                (_, true) => Style::new().fg(ERR),
-                (2, _) => Style::new().fg(HILITE).add_modifier(Modifier::BOLD),
-                (1, _) => Style::new().fg(ACCENT),
-                _ => Style::new().fg(DIM),
+                (_, true) => Style::new().fg(p::error()),
+                (2, _) => Style::new().fg(p::highlight()).add_modifier(Modifier::BOLD),
+                (1, _) => Style::new().fg(p::accent()),
+                _ => Style::new().fg(p::muted()),
             };
             let (a, ca) = boxes[&e.from];
             let (b, cb) = boxes[&e.to];
@@ -492,7 +492,7 @@ impl FlowView {
         }
         for (r, more) in hidden {
             let y = r.y + r.height.saturating_sub(2);
-            buf.set_string(r.x + 2, y, format!("+{more} more"), Style::new().fg(DIM));
+            buf.set_string(r.x + 2, y, format!("+{more} more"), Style::new().fg(p::muted()));
         }
     }
 
@@ -500,12 +500,12 @@ impl FlowView {
         let health = n.health(now);
         let (mark, color) = health_mark(health);
         let border = if selected {
-            Style::new().fg(crate::palette::FG_BRIGHT).add_modifier(Modifier::BOLD)
+            Style::new().fg(p::fg_bright()).add_modifier(Modifier::BOLD)
         } else {
             Style::new().fg(color)
         };
         let title_style = if selected {
-            Style::new().fg(crate::palette::BG).bg(color)
+            Style::new().fg(p::bg()).bg(color)
         } else {
             Style::new().fg(color)
         };
@@ -521,12 +521,12 @@ impl FlowView {
         let rate = n.series.sum(now, 10, LINES) as f64 / 10.0;
         let w = n.series.sum(now, HISTORY_SECS, WARNS);
         let e = n.series.sum(now, HISTORY_SECS, ERRORS);
-        let mut spans = vec![Span::styled(format!("{rate:.1}/s"), Style::new().fg(ACCENT))];
+        let mut spans = vec![Span::styled(format!("{rate:.1}/s"), Style::new().fg(p::accent()))];
         if w > 0 {
-            spans.push(Span::styled(format!(" ▲{w}"), Style::new().fg(WARN)));
+            spans.push(Span::styled(format!(" ▲{w}"), Style::new().fg(p::warn())));
         }
         if e > 0 {
-            spans.push(Span::styled(format!(" ✖{e}"), Style::new().fg(ERR)));
+            spans.push(Span::styled(format!(" ✖{e}"), Style::new().fg(p::error())));
         }
         Line::from(spans).render_into(inner, buf);
     }
@@ -543,11 +543,11 @@ impl FlowView {
         };
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(if self.focus == Focus::Graph { color } else { DIM }))
+            .border_style(Style::new().fg(if self.focus == Focus::Graph { color } else { p::muted() }))
             .title(Line::from(vec![
                 Span::styled(format!(" {mark} {word} "), Style::new().fg(color)),
                 Span::styled(format!("{} ", n.label), Style::new().add_modifier(Modifier::BOLD)),
-                Span::styled(format!("· {} ", s.columns.get(n.column).cloned().unwrap_or_default()), Style::new().fg(DIM)),
+                Span::styled(format!("· {} ", s.columns.get(n.column).cloned().unwrap_or_default()), Style::new().fg(p::muted())),
             ]));
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -560,20 +560,20 @@ impl FlowView {
         let mut lines = vec![
             Line::from(vec![
                 Span::raw(format!("lines {rate:.1}/s  ")),
-                Span::styled(format!("warn {w}  "), Style::new().fg(if w > 0 { WARN } else { DIM })),
-                Span::styled(format!("err {e}"), Style::new().fg(if e > 0 { ERR } else { DIM })),
-                Span::styled(format!(" (5m)  total {}", n.total), Style::new().fg(DIM)),
+                Span::styled(format!("warn {w}  "), Style::new().fg(if w > 0 { p::warn() } else { p::muted() })),
+                Span::styled(format!("err {e}"), Style::new().fg(if e > 0 { p::error() } else { p::muted() })),
+                Span::styled(format!(" (5m)  total {}", n.total), Style::new().fg(p::muted())),
             ]),
             Line::styled(
                 match n.last_seen {
                     Some(t) => format!("last seen {} ago", ago(t)),
                     None => "never seen".into(),
                 },
-                Style::new().fg(DIM),
+                Style::new().fg(p::muted()),
             ),
         ];
         if !n.prefixes.is_empty() {
-            lines.push(Line::styled(format!("targets {}", n.prefixes.join(", ")), Style::new().fg(DIM)));
+            lines.push(Line::styled(format!("targets {}", n.prefixes.join(", ")), Style::new().fg(p::muted())));
         }
         for ed in s.edges.iter().filter(|ed| ed.to == self.selected) {
             lines.push(edge_line("in  ◂ ", &s.nodes[ed.from].label, ed, s.now));
@@ -590,12 +590,12 @@ impl FlowView {
             .take(room)
             .collect();
         for r in issues {
-            let c = if r.level == Level::ERROR { ERR } else { WARN };
+            let c = if r.level == Level::ERROR { p::error() } else { p::warn() };
             lines.push(Line::from(vec![
                 Span::styled("⚑ ", Style::new().fg(c)),
-                Span::styled(format!("{:>4} ", ago(r.mono)), Style::new().fg(DIM)),
+                Span::styled(format!("{:>4} ", ago(r.mono)), Style::new().fg(p::muted())),
                 Span::styled(format!("{} ", r.message), Style::new().fg(c)),
-                Span::styled(r.fields.clone(), Style::new().fg(DIM)),
+                Span::styled(r.fields.clone(), Style::new().fg(p::muted())),
             ]));
         }
         frame.render_widget(Paragraph::new(lines), text_area);
@@ -605,15 +605,15 @@ impl FlowView {
         let l = n.series.last(s.now, fit, LINES);
         let er = n.series.last(s.now, fit, ERRORS);
         let [l1, l2, l3, l4] = Layout::vertical([Constraint::Length(1), Constraint::Length(2), Constraint::Length(1), Constraint::Length(2)]).areas(spark_area);
-        frame.render_widget(Line::styled(format!("lines/s 60s  peak {}", l.iter().max().unwrap_or(&0)), Style::new().fg(DIM)), l1);
-        frame.render_widget(Sparkline::default().data(&l).style(Style::new().fg(ACCENT)), l2);
-        frame.render_widget(Line::styled(format!("errors/s 60s  peak {}", er.iter().max().unwrap_or(&0)), Style::new().fg(DIM)), l3);
-        frame.render_widget(Sparkline::default().data(&er).style(Style::new().fg(ERR)), l4);
+        frame.render_widget(Line::styled(format!("lines/s 60s  peak {}", l.iter().max().unwrap_or(&0)), Style::new().fg(p::muted())), l1);
+        frame.render_widget(Sparkline::default().data(&l).style(Style::new().fg(p::accent())), l2);
+        frame.render_widget(Line::styled(format!("errors/s 60s  peak {}", er.iter().max().unwrap_or(&0)), Style::new().fg(p::muted())), l3);
+        frame.render_widget(Sparkline::default().data(&er).style(Style::new().fg(p::error())), l4);
     }
 
     fn render_logs(&mut self, frame: &mut Frame, area: Rect, s: &Snapshot) {
         let focused = self.focus == Focus::Logs;
-        let border = Style::new().fg(if focused { HILITE } else { DIM });
+        let border = Style::new().fg(if focused { p::highlight() } else { p::muted() });
         if let Some(t) = self.trace.clone() {
             let entries = trace_entries(s, &t);
             self.trace_cursor = self.trace_cursor.min(entries.len().saturating_sub(1));
@@ -633,12 +633,12 @@ impl FlowView {
                     let r = &entries[i];
                     let rel = start.map(|st| r.mono.duration_since(st).as_millis()).unwrap_or(0);
                     let mut spans = vec![
-                        Span::styled(r.at.format("%H:%M:%S%.3f ").to_string(), Style::new().fg(DIM)),
-                        Span::styled(format!("+{rel:>5}ms "), Style::new().fg(DIM)),
+                        Span::styled(r.at.format("%H:%M:%S%.3f ").to_string(), Style::new().fg(p::muted())),
+                        Span::styled(format!("+{rel:>5}ms "), Style::new().fg(p::muted())),
                         Span::raw("  ".repeat(r.depth as usize)),
                     ];
                     spans.extend(record_spans(r, &s.nodes[r.node].label));
-                    spans.push(Span::styled(format!("  {}", r.target), Style::new().fg(DIM)));
+                    spans.push(Span::styled(format!("  {}", r.target), Style::new().fg(p::muted())));
                     let mut line = Line::from(spans);
                     if i == self.trace_cursor && focused {
                         line = line.style(Style::new().add_modifier(Modifier::REVERSED));
@@ -671,7 +671,7 @@ impl FlowView {
         let lines: Vec<Line> = window(rows.len(), cur, inner.height as usize)
             .map(|i| {
                 let r = &rows[i];
-                let mut spans = vec![Span::styled(r.at.format("%H:%M:%S ").to_string(), Style::new().fg(DIM))];
+                let mut spans = vec![Span::styled(r.at.format("%H:%M:%S ").to_string(), Style::new().fg(p::muted()))];
                 spans.extend(record_spans(r, &s.nodes[r.node].label));
                 let mut line = Line::from(spans);
                 if i == cur && focused {
@@ -707,37 +707,37 @@ fn window(len: usize, cursor: usize, height: usize) -> std::ops::Range<usize> {
 
 fn health_mark(h: Health) -> (&'static str, Color) {
     match h {
-        Health::Idle => ("·", DIM),
-        Health::Ok => ("✔", OK),
-        Health::Warn => ("▲", WARN),
-        Health::Error => ("✖", ERR),
+        Health::Idle => ("·", p::muted()),
+        Health::Ok => ("✔", p::ok()),
+        Health::Warn => ("▲", p::warn()),
+        Health::Error => ("✖", p::error()),
     }
 }
 
 fn level_style(l: Level) -> Style {
     match l {
-        Level::ERROR => Style::new().fg(ERR),
-        Level::WARN => Style::new().fg(WARN),
-        Level::INFO => Style::new().fg(crate::palette::INFO),
-        Level::DEBUG => Style::new().fg(ACCENT),
-        _ => Style::new().fg(DIM),
+        Level::ERROR => Style::new().fg(p::error()),
+        Level::WARN => Style::new().fg(p::warn()),
+        Level::INFO => Style::new().fg(p::info()),
+        Level::DEBUG => Style::new().fg(p::accent()),
+        _ => Style::new().fg(p::muted()),
     }
 }
 
 fn record_spans(r: &Record, node: &str) -> Vec<Span<'static>> {
-    let mut v = vec![Span::styled(format!("{:<5} ", r.level), level_style(r.level)), Span::styled(format!("{node} "), Style::new().fg(DIM))];
+    let mut v = vec![Span::styled(format!("{:<5} ", r.level), level_style(r.level)), Span::styled(format!("{node} "), Style::new().fg(p::muted()))];
     match r.kind {
         Kind::Event => {
             let style = if r.level <= Level::WARN { level_style(r.level) } else { Style::new() };
             v.push(Span::styled(format!("{} ", r.message), style));
         }
-        Kind::SpanOpen => v.push(Span::styled(format!("▶ {} ", r.name), Style::new().fg(ACCENT))),
+        Kind::SpanOpen => v.push(Span::styled(format!("▶ {} ", r.name), Style::new().fg(p::accent()))),
         Kind::SpanClose { busy } => {
-            v.push(Span::styled(format!("◀ {} {:.1}ms ", r.name, busy.as_secs_f64() * 1000.0), Style::new().fg(ACCENT)))
+            v.push(Span::styled(format!("◀ {} {:.1}ms ", r.name, busy.as_secs_f64() * 1000.0), Style::new().fg(p::accent())))
         }
     }
     if !r.fields.is_empty() {
-        v.push(Span::styled(r.fields.clone(), Style::new().fg(DIM)));
+        v.push(Span::styled(r.fields.clone(), Style::new().fg(p::muted())));
     }
     v
 }
@@ -745,10 +745,10 @@ fn record_spans(r: &Record, node: &str) -> Vec<Span<'static>> {
 fn edge_line(prefix: &str, other: &str, e: &Edge, now: u64) -> Line<'static> {
     let rate = e.series.sum(now, 60, LINES) as f64 / 60.0;
     Line::from(vec![
-        Span::styled(prefix.to_string(), Style::new().fg(DIM)),
-        Span::styled(format!("{other} "), Style::new().fg(ACCENT)),
+        Span::styled(prefix.to_string(), Style::new().fg(p::muted())),
+        Span::styled(format!("{other} "), Style::new().fg(p::accent())),
         Span::raw(format!("{rate:.2}/s")),
-        Span::styled(format!("  total {}", e.total), Style::new().fg(DIM)),
+        Span::styled(format!("  total {}", e.total), Style::new().fg(p::muted())),
     ])
 }
 
@@ -844,7 +844,7 @@ trait RenderInto {
 /// the view looks the same whatever the host app or terminal draws underneath.
 fn fill(area: Rect, buf: &mut Buffer) {
     Clear.render_into(area, buf);
-    Block::new().style(Style::new().bg(crate::palette::BG).fg(crate::palette::FG)).render_into(area, buf);
+    Block::new().style(Style::new().bg(p::bg()).fg(p::fg())).render_into(area, buf);
 }
 
 impl<W: ratatui::widgets::Widget> RenderInto for W {

@@ -111,5 +111,5 @@ fn draws_on_carnation_not_the_terminal_background() {
         .filter(|c| c.bg == ratatui::style::Color::Reset || c.fg == ratatui::style::Color::Reset)
         .count();
     assert_eq!(reset, 0, "every cell should carry an explicit colour");
-    assert_eq!(buf[(70, 20)].bg, flowmap::palette::BG);
+    assert_eq!(buf[(70, 20)].bg, palette::tui::bg());
 }
