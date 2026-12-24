@@ -17,6 +17,7 @@
 
 mod layer;
 pub mod palette;
+pub mod scroll;
 mod store;
 mod topology;
 mod view;

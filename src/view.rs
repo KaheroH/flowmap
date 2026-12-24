@@ -71,6 +71,12 @@ pub struct FlowView {
     trace: Option<Arc<str>>,
     trace_cursor: usize,
     small_pane: Pane,
+    /// First visible row of each scrolled list, kept between frames for `scroll::offset`.
+    /// Cells because drawing borrows the view immutably.
+    log_offset: std::cell::Cell<usize>,
+    trace_offset: std::cell::Cell<usize>,
+    /// Per graph column.
+    column_offsets: std::cell::RefCell<HashMap<usize, usize>>,
 }
 
 impl FlowView {
@@ -88,6 +94,9 @@ impl FlowView {
             log_cursor: None,
             trace: None,
             trace_cursor: 0,
+            log_offset: Default::default(),
+            trace_offset: Default::default(),
+            column_offsets: Default::default(),
             small_pane: Pane::Graph,
         }
     }
@@ -425,10 +434,12 @@ impl FlowView {
             let fits = ((avail + spacing) / (3 + spacing)).max(1) as usize;
             spaced.push(spacing == 1);
             let sel_row = ns.iter().position(|&x| x == self.selected);
+            let prev = self.column_offsets.borrow().get(&ci).copied().unwrap_or(0);
             let offset = match sel_row {
-                Some(row) if row >= fits => row + 1 - fits,
-                _ => 0,
+                Some(row) => crate::scroll::offset(prev, row, ns.len(), fits),
+                None => prev.min(ns.len().saturating_sub(fits)),
             };
+            self.column_offsets.borrow_mut().insert(ci, offset);
             for (row, &node) in ns.iter().enumerate().skip(offset).take(fits) {
                 let y = r.y + 1 + (row - offset) as u16 * (3 + spacing);
                 let b = Rect { x: r.x + 2, y, width: cw.saturating_sub(4).max(4), height: 3 };
@@ -628,7 +639,9 @@ impl FlowView {
             let inner = block.inner(area);
             frame.render_widget(block, area);
             let start = entries.first().map(|r| r.mono);
-            let rows: Vec<Line> = window(entries.len(), self.trace_cursor, inner.height as usize)
+            let first = crate::scroll::offset(self.trace_offset.get(), self.trace_cursor, entries.len(), inner.height as usize);
+            self.trace_offset.set(first);
+            let rows: Vec<Line> = window(entries.len(), first, inner.height as usize)
                 .map(|i| {
                     let r = &entries[i];
                     let rel = start.map(|st| r.mono.duration_since(st).as_millis()).unwrap_or(0);
@@ -668,7 +681,9 @@ impl FlowView {
             Some(seq) => rows.partition_point(|r| r.seq < seq).min(rows.len() - 1),
             None => rows.len() - 1,
         };
-        let lines: Vec<Line> = window(rows.len(), cur, inner.height as usize)
+        let first = crate::scroll::offset(self.log_offset.get(), cur, rows.len(), inner.height as usize);
+        self.log_offset.set(first);
+        let lines: Vec<Line> = window(rows.len(), first, inner.height as usize)
             .map(|i| {
                 let r = &rows[i];
                 let mut spans = vec![Span::styled(r.at.format("%H:%M:%S ").to_string(), Style::new().fg(p::muted()))];
@@ -696,13 +711,10 @@ fn trace_entries(s: &Snapshot, t: &Arc<str>) -> Vec<Arc<Record>> {
     s.records.iter().filter(|r| r.trace.as_deref() == Some(&**t)).cloned().collect()
 }
 
-/// Indices of a `height`-row window over `len` rows that keeps `cursor` visible, biased to the end.
-fn window(len: usize, cursor: usize, height: usize) -> std::ops::Range<usize> {
-    if len <= height {
-        return 0..len;
-    }
-    let start = cursor.saturating_sub(height.saturating_sub(1)).min(len - height);
-    start..start + height
+/// Indices of a `height`-row window over `len` rows starting at `first` (from `scroll::offset`).
+fn window(len: usize, first: usize, height: usize) -> std::ops::Range<usize> {
+    let start = first.min(len.saturating_sub(height));
+    start..(start + height).min(len)
 }
 
 fn health_mark(h: Health) -> (&'static str, Color) {
