@@ -23,7 +23,7 @@ mod topology;
 mod view;
 
 pub use layer::FlowLayer;
-pub use store::{Flow, Health};
+pub use store::{Flow, Health, Problem};
 pub use topology::Topology;
 pub use view::FlowView;
 

@@ -113,3 +113,26 @@ fn draws_on_carnation_not_the_terminal_background() {
     assert_eq!(reset, 0, "every cell should carry an explicit colour");
     assert_eq!(buf[(70, 20)].bg, palette::tui::bg());
 }
+
+#[test]
+fn spyglass_chrome_and_latest_problem() {
+    let topo = flowmap::Topology::new("demo")
+        .column("Input").node("ui", "UI loop", &["render::demo::app"])
+        .column("Work").node("api", "API client", &["render::demo::api"]);
+    let (layer, flow) = flowmap::layer(&topo);
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), demo::app::key);
+
+    let p = flow.latest_problem(std::time::Duration::from_secs(30)).expect("an error was logged");
+    assert_eq!(p.level, tracing::Level::ERROR);
+    assert_eq!(p.text, "giving up attempts=3");
+
+    let mut view = flowmap::FlowView::new(flow);
+    let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    term.draw(|f| view.render(f, f.area())).unwrap();
+    let buf = term.backend().buffer();
+    assert_eq!(buf[(0, 0)].bg, palette::tui::surface(), "header bar");
+    assert_eq!(buf[(0, 39)].bg, palette::tui::surface(), "footer bar");
+    let s = screen(&term);
+    assert!(s.lines().next().unwrap().starts_with(" flowmap │ demo │"), "{s}");
+    assert!(!s.contains('╭'), "no rounded corners");
+}

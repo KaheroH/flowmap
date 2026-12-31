@@ -25,7 +25,7 @@ use tracing::Level;
 
 use crate::store::{ERRORS, Edge, Flow, HISTORY_SECS, Health, Kind, LINES, Node, Record, WARNS};
 
-use ::palette::tui as p;
+use ::palette::tui::{self as p, chrome};
 
 /// Width and height below which one view shows at a time.
 const SMALL_W: u16 = 100;
@@ -80,6 +80,12 @@ pub struct FlowView {
 }
 
 impl FlowView {
+    /// The handle this view reads from, for a host app's own use of the store, such as
+    /// [`Flow::latest_problem`] in its footer.
+    pub fn flow(&self) -> &Flow {
+        &self.flow
+    }
+
     pub fn new(flow: Flow) -> Self {
         Self {
             flow,
@@ -350,60 +356,44 @@ impl FlowView {
                 Health::Idle => {}
             }
         }
-        let sep = || Span::styled(" │ ", Style::new().fg(p::muted()));
-        let mut spans = vec![
-            Span::styled(" ◈ flowmap", Style::new().fg(p::accent()).add_modifier(Modifier::BOLD)),
-            sep(),
-            Span::raw(s.app.clone()),
-            sep(),
-            Span::styled(format!("✔ {ok} "), Style::new().fg(p::ok())),
-            Span::styled(format!("▲ {w} "), Style::new().fg(p::warn())),
-            Span::styled(format!("✖ {e}"), Style::new().fg(p::error())),
-            sep(),
-            Span::raw(format!("{} nodes  {} edges", s.nodes.len(), s.edges.len())),
-            sep(),
-            Span::raw(format!("{} records", s.records.len())),
+        let mut segs = vec![
+            Line::from(s.app.clone()),
+            Line::from(vec![
+                chrome::Mark::Ok.span(),
+                Span::raw(format!(" {ok} ")),
+                chrome::Mark::Warn.span(),
+                Span::raw(format!(" {w} ")),
+                chrome::Mark::Err.span(),
+                Span::raw(format!(" {e}")),
+            ]),
+            Line::from(format!("{} nodes  {} edges", s.nodes.len(), s.edges.len())),
         ];
+        let mut records = vec![Span::raw(format!("{} records", s.records.len()))];
         if s.dropped > 0 {
-            spans.push(Span::styled(format!(" ({} rotated out)", s.dropped), Style::new().fg(p::muted())));
+            records.push(Span::styled(format!(" ({} rotated out)", s.dropped), Style::new().fg(p::muted())));
         }
-        spans.push(sep());
-        spans.push(Span::raw(Local::now().format("%H:%M:%S").to_string()));
+        segs.push(Line::from(records));
+        segs.push(Line::from(Local::now().format("%H:%M:%S").to_string()));
         if self.pause_state {
-            spans.push(sep());
-            spans.push(Span::styled(
+            segs.push(Line::from(Span::styled(
                 format!("PAUSED {}s ago", s.taken.elapsed().as_secs()),
-                Style::new().fg(p::bg()).bg(p::warn()),
-            ));
+                Style::new().fg(p::warn()).add_modifier(Modifier::BOLD),
+            )));
         }
-        frame.render_widget(Line::from(spans), area);
+        frame.render_widget(chrome::bar(chrome::header("flowmap", segs)), area);
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
-        let key = |k: &str| Span::styled(format!(" {k} "), Style::new().fg(p::bg()).bg(p::subtle()));
-        let lbl = |t: String| Span::raw(format!(" {t}  "));
         let level = if self.min_level == Level::TRACE { "all".to_string() } else { format!("≥{}", self.min_level) };
-        let spans = vec![
-            key("←↓↑→"),
-            lbl("select".into()),
-            key("Tab"),
-            lbl(format!("focus:{}", if self.focus == Focus::Graph { "graph" } else { "logs" })),
-            key("⏎"),
-            lbl("trace".into()),
-            key("a"),
-            lbl(format!("logs:{}", if self.scope_all { "all" } else { "selected" })),
-            key("f"),
-            lbl(format!("level:{level}")),
-            key("s"),
-            lbl(format!("spans:{}", if self.show_spans { "on" } else { "off" })),
-            key("x"),
-            lbl(format!("edges:{}", if self.edges_all { "all" } else { "selected" })),
-            key("space"),
-            lbl(if self.pause_state { "resume".into() } else { "pause".into() }),
-            key("Esc"),
-            lbl("back".into()),
-        ];
-        frame.render_widget(Line::from(spans), area);
+        let hints = format!(
+            "hnei select  Tab focus:{}  Enter trace  a logs:{}  f level:{level}  s spans:{}  x edges:{}  space {}  Esc back",
+            if self.focus == Focus::Graph { "graph" } else { "logs" },
+            if self.scope_all { "all" } else { "selected" },
+            if self.show_spans { "on" } else { "off" },
+            if self.edges_all { "all" } else { "selected" },
+            if self.pause_state { "resume" } else { "pause" },
+        );
+        frame.render_widget(chrome::bar(chrome::hints(hints)), area);
     }
 
     fn render_graph(&self, buf: &mut Buffer, area: Rect, s: &Snapshot) {
@@ -451,8 +441,7 @@ impl FlowView {
             let worst = ns.iter().map(|&i| s.nodes[i].health(s.now)).max().unwrap_or(Health::Idle);
             let (mark, color) = health_mark(worst);
             Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(Style::new().fg(p::muted()))
+                .border_style(Style::new().fg(chrome::border(false)))
                 .title(Line::from(vec![
                     Span::styled(format!(" {mark} "), Style::new().fg(color)),
                     Span::styled(format!("{} ", s.columns[*c]), Style::new().fg(p::muted())),
@@ -553,8 +542,7 @@ impl FlowView {
             Health::Error => "Error",
         };
         let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(if self.focus == Focus::Graph { color } else { p::muted() }))
+            .border_style(Style::new().fg(chrome::border(self.focus == Focus::Graph)))
             .title(Line::from(vec![
                 Span::styled(format!(" {mark} {word} "), Style::new().fg(color)),
                 Span::styled(format!("{} ", n.label), Style::new().add_modifier(Modifier::BOLD)),
@@ -624,7 +612,7 @@ impl FlowView {
 
     fn render_logs(&mut self, frame: &mut Frame, area: Rect, s: &Snapshot) {
         let focused = self.focus == Focus::Logs;
-        let border = Style::new().fg(if focused { p::highlight() } else { p::muted() });
+        let border = Style::new().fg(chrome::border(focused));
         if let Some(t) = self.trace.clone() {
             let entries = trace_entries(s, &t);
             self.trace_cursor = self.trace_cursor.min(entries.len().saturating_sub(1));
@@ -633,7 +621,6 @@ impl FlowView {
                 _ => 0,
             };
             let block = Block::bordered()
-                .border_type(BorderType::Rounded)
                 .border_style(border)
                 .title(format!(" Trace {t} · {} entries · {span_ms} ms ", entries.len()));
             let inner = block.inner(area);
@@ -654,7 +641,7 @@ impl FlowView {
                     spans.push(Span::styled(format!("  {}", r.target), Style::new().fg(p::muted())));
                     let mut line = Line::from(spans);
                     if i == self.trace_cursor && focused {
-                        line = line.style(Style::new().add_modifier(Modifier::REVERSED));
+                        line = line.style(chrome::selected(true));
                     }
                     line
                 })
@@ -669,7 +656,6 @@ impl FlowView {
         let spans = if self.show_spans { "" } else { " [spans hidden]" };
         let follow = if self.log_cursor.is_none() { " following" } else { "" };
         let block = Block::bordered()
-            .border_type(BorderType::Rounded)
             .border_style(border)
             .title(format!(" Logs: {scope}{level}{spans} · {} lines{follow} ", rows.len()));
         let inner = block.inner(area);
@@ -690,7 +676,7 @@ impl FlowView {
                 spans.extend(record_spans(r, &s.nodes[r.node].label));
                 let mut line = Line::from(spans);
                 if i == cur && focused {
-                    line = line.style(Style::new().add_modifier(Modifier::REVERSED));
+                    line = line.style(chrome::selected(true));
                 }
                 line
             })
@@ -719,10 +705,10 @@ fn window(len: usize, first: usize, height: usize) -> std::ops::Range<usize> {
 
 fn health_mark(h: Health) -> (&'static str, Color) {
     match h {
-        Health::Idle => ("·", p::muted()),
-        Health::Ok => ("✔", p::ok()),
-        Health::Warn => ("▲", p::warn()),
-        Health::Error => ("✖", p::error()),
+        Health::Idle => (chrome::Mark::Unknown.glyph(), chrome::Mark::Unknown.color()),
+        Health::Ok => (chrome::Mark::Ok.glyph(), chrome::Mark::Ok.color()),
+        Health::Warn => (chrome::Mark::Warn.glyph(), chrome::Mark::Warn.color()),
+        Health::Error => (chrome::Mark::Err.glyph(), chrome::Mark::Err.color()),
     }
 }
 

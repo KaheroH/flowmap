@@ -291,6 +291,15 @@ impl Node {
     }
 }
 
+/// A warning or error event, as a footer shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Problem {
+    pub at: DateTime<Local>,
+    pub level: Level,
+    /// The message, then its fields.
+    pub text: String,
+}
+
 /// Cloneable handle to the shared state. Cheap to clone.
 #[derive(Clone)]
 pub struct Flow {
@@ -304,6 +313,21 @@ impl Flow {
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The newest WARN or ERROR event no older than `max_age`, for a footer's status line.
+    pub fn latest_problem(&self, max_age: Duration) -> Option<Problem> {
+        let g = self.lock();
+        g.records
+            .iter()
+            .rev()
+            .take_while(|r| r.mono.elapsed() <= max_age)
+            .find(|r| r.kind == Kind::Event && r.level <= Level::WARN)
+            .map(|r| Problem {
+                at: r.at,
+                level: r.level,
+                text: if r.fields.is_empty() { r.message.clone() } else { format!("{} {}", r.message, r.fields) },
+            })
     }
 
     /// Node counts by health, for a status bar: (ok, warn, error).
