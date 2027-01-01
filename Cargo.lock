@@ -924,7 +924,7 @@ dependencies = [
 [[package]]
 name = "palette"
 version = "0.1.0"
-source = "git+https://github.com/KaheroH/palette?branch=root#fc88522e330803a468f410e144045005f3db2bd8"
+source = "git+https://github.com/KaheroH/palette?branch=root#aa1d01368266955a73dd991fc53cdd63af770a3f"
 dependencies = [
  "arc-swap",
  "notify",

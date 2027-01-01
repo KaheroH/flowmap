@@ -7,7 +7,8 @@
 //! let (layer, flow) = flowmap::layer(&topo);
 //! tracing_subscriber::registry().with(file_layer).with(layer.with_filter(filter)).init();
 //! let mut view = flowmap::FlowView::new(flow);
-//! // in the draw loop: view.render(frame, area); in the key handler: view.handle_key(key)
+//! // in the draw loop: view.render(frame, area); in the key handler: view.handle_key(key);
+//! // for taps (Termux sends touches as mouse events): view.handle_mouse(mouse)
 //! ```
 //!
 //! Keys the view uses while it has focus, so a host app shouldn't toggle the view with any of

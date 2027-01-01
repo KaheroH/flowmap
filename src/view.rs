@@ -8,6 +8,11 @@
 //! - logs / trace: the selected node's records, or one trace (form: raw).
 //!
 //! Below 100×30 one view shows at a time and Tab moves to the next.
+//!
+//! Everything works by tap too, for a phone (Termux sends touches as mouse events), when the
+//! host passes mouse events to [`FlowView::handle_mouse`]: a tap selects a node, a log line or a
+//! trace entry, a second tap on it does what Enter does, the footer's hints are buttons, and the
+//! scroll wheel moves the focused pane's cursor.
 
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
@@ -15,8 +20,8 @@ use chrono::Local;
 use ratatui::{
     Frame,
     buffer::Buffer,
-    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
-    layout::{Constraint, Layout, Rect},
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
+    layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Paragraph, Sparkline},
@@ -35,6 +40,18 @@ const SMALL_H: u16 = 30;
 enum Focus {
     Graph,
     Logs,
+}
+
+/// What a tap at a point hits, recorded as each frame draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hit {
+    Node(usize),
+    /// A log line by sequence number, and whether it's the one the cursor is on.
+    Log { seq: u64, current: bool },
+    /// A trace entry by index, and whether it's the one the cursor is on.
+    Trace { index: usize, current: bool },
+    /// A footer hint, which does what its key does.
+    Key(KeyCode),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +94,8 @@ pub struct FlowView {
     trace_offset: std::cell::Cell<usize>,
     /// Per graph column.
     column_offsets: std::cell::RefCell<HashMap<usize, usize>>,
+    /// Tap targets from the last frame, for `handle_mouse`.
+    hits: std::cell::RefCell<Vec<(Rect, Hit)>>,
 }
 
 impl FlowView {
@@ -103,6 +122,7 @@ impl FlowView {
             log_offset: Default::default(),
             trace_offset: Default::default(),
             column_offsets: Default::default(),
+            hits: Default::default(),
             small_pane: Pane::Graph,
         }
     }
@@ -218,6 +238,49 @@ impl FlowView {
         true
     }
 
+    /// Handle a mouse event: a tap, or the wheel. Returns false when a tap asks to leave the
+    /// view (the footer's Back with nothing to back out of), so the host app can close it.
+    pub fn handle_mouse(&mut self, m: MouseEvent) -> bool {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        match m.kind {
+            MouseEventKind::ScrollDown => return self.handle_key(key(KeyCode::Down)),
+            MouseEventKind::ScrollUp => return self.handle_key(key(KeyCode::Up)),
+            MouseEventKind::Down(MouseButton::Left) => {}
+            _ => return true,
+        }
+        let p = Position { x: m.column, y: m.row };
+        let hit = self.hits.borrow().iter().find(|(r, _)| r.contains(p)).map(|(_, h)| *h);
+        let Some(hit) = hit else {
+            tracing::trace!(x = m.column, y = m.row, "tap on nothing tappable");
+            return true;
+        };
+        tracing::debug!(?hit, "tap");
+        match hit {
+            Hit::Node(n) if n == self.selected && self.focus == Focus::Graph => self.enter(),
+            Hit::Node(n) => {
+                if n != self.selected {
+                    self.selected = n;
+                    self.log_cursor = None;
+                }
+                self.focus = Focus::Graph;
+            }
+            Hit::Log { current: true, .. } if self.focus == Focus::Logs => self.enter(),
+            Hit::Log { seq, .. } => {
+                self.focus = Focus::Logs;
+                // The newest line is the followed one, as moving onto it with the keys does.
+                let newest = self.with_snapshot(|s| self.filtered(s).last().map(|r| r.seq));
+                self.log_cursor = if newest == Some(seq) { None } else { Some(seq) };
+            }
+            Hit::Trace { current: true, .. } if self.focus == Focus::Logs => self.enter(),
+            Hit::Trace { index, .. } => {
+                self.focus = Focus::Logs;
+                self.trace_cursor = index;
+            }
+            Hit::Key(code) => return self.handle_key(key(code)),
+        }
+        true
+    }
+
     fn move_node(&mut self, dx: i32, dy: i32) {
         let target = self.with_snapshot(|s| {
             let cols = columns_with_nodes(s);
@@ -319,8 +382,10 @@ impl FlowView {
         if snap.nodes.get(self.selected).is_none() {
             self.selected = 0;
         }
+        self.hits.borrow_mut().clear();
+        let hints = footer_rows(&self.footer_items(), area.width);
         let [header, body, footer] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)]).areas(area);
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(hints.len() as u16)]).areas(area);
         fill(area, frame.buffer_mut());
         self.render_header(frame, header, &snap);
 
@@ -339,7 +404,7 @@ impl FlowView {
             self.render_detail(frame, left, &snap);
             self.render_logs(frame, right, &snap);
         }
-        self.render_footer(frame, footer);
+        self.render_footer(frame, footer, &hints);
         // The paused snapshot was taken out above so the panes could borrow `self` mutably.
         if self.pause_state {
             self.paused = Some(snap);
@@ -383,17 +448,38 @@ impl FlowView {
         frame.render_widget(chrome::bar(chrome::header("flowmap", segs)), area);
     }
 
-    fn render_footer(&self, frame: &mut Frame, area: Rect) {
+    /// The footer's hints, each with the key a tap on it presses (none for the first, which
+    /// only says how to move).
+    fn footer_items(&self) -> Vec<(String, Option<KeyCode>)> {
         let level = if self.min_level == Level::TRACE { "all".to_string() } else { format!("≥{}", self.min_level) };
-        let hints = format!(
-            "hnei select  Tab focus:{}  Enter trace  a logs:{}  f level:{level}  s spans:{}  x edges:{}  space {}  Esc back",
-            if self.focus == Focus::Graph { "graph" } else { "logs" },
-            if self.scope_all { "all" } else { "selected" },
-            if self.show_spans { "on" } else { "off" },
-            if self.edges_all { "all" } else { "selected" },
-            if self.pause_state { "resume" } else { "pause" },
-        );
-        frame.render_widget(chrome::bar(chrome::hints(hints)), area);
+        vec![
+            ("hnei select".into(), None),
+            (format!("Tab focus:{}", if self.focus == Focus::Graph { "graph" } else { "logs" }), Some(KeyCode::Tab)),
+            ("Enter trace".into(), Some(KeyCode::Enter)),
+            (format!("a logs:{}", if self.scope_all { "all" } else { "selected" }), Some(KeyCode::Char('a'))),
+            (format!("f level:{level}"), Some(KeyCode::Char('f'))),
+            (format!("s spans:{}", if self.show_spans { "on" } else { "off" }), Some(KeyCode::Char('s'))),
+            (format!("x edges:{}", if self.edges_all { "all" } else { "selected" }), Some(KeyCode::Char('x'))),
+            (format!("space {}", if self.pause_state { "resume" } else { "pause" }), Some(KeyCode::Char(' '))),
+            ("Esc back".into(), Some(KeyCode::Esc)),
+        ]
+    }
+
+    /// One row per line of hints, wrapped to the width, each tappable hint a target.
+    fn render_footer(&self, frame: &mut Frame, area: Rect, rows: &[Vec<(String, Option<KeyCode>)>]) {
+        for (y, row) in rows.iter().enumerate() {
+            let line = Rect { y: area.y + y as u16, height: 1, ..area };
+            let mut x = line.x + 1;
+            for (text, code) in row {
+                let w = text.chars().count() as u16;
+                if let Some(code) = code {
+                    self.hits.borrow_mut().push((Rect { x, y: line.y, width: w, height: 1 }, Hit::Key(*code)));
+                }
+                x += w + 2;
+            }
+            let text = row.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("  ");
+            frame.render_widget(chrome::bar(chrome::hints(text)), line);
+        }
     }
 
     fn render_graph(&self, buf: &mut Buffer, area: Rect, s: &Snapshot) {
@@ -489,6 +575,7 @@ impl FlowView {
         // Boxes last, over the edges.
         for (&node, &(b, _)) in &boxes {
             self.draw_node(buf, b, &s.nodes[node], node == self.selected, s.now);
+            self.hits.borrow_mut().push((b, Hit::Node(node)));
         }
         for (r, more) in hidden {
             let y = r.y + r.height.saturating_sub(2);
@@ -629,8 +716,11 @@ impl FlowView {
             let first = crate::scroll::offset(self.trace_offset.get(), self.trace_cursor, entries.len(), inner.height as usize);
             self.trace_offset.set(first);
             let rows: Vec<Line> = window(entries.len(), first, inner.height as usize)
-                .map(|i| {
+                .enumerate()
+                .map(|(y, i)| {
                     let r = &entries[i];
+                    let row = Rect { y: inner.y + y as u16, height: 1, ..inner };
+                    self.hits.borrow_mut().push((row, Hit::Trace { index: i, current: i == self.trace_cursor }));
                     let rel = start.map(|st| r.mono.duration_since(st).as_millis()).unwrap_or(0);
                     let mut spans = vec![
                         Span::styled(r.at.format("%H:%M:%S%.3f ").to_string(), Style::new().fg(p::muted())),
@@ -670,8 +760,11 @@ impl FlowView {
         let first = crate::scroll::offset(self.log_offset.get(), cur, rows.len(), inner.height as usize);
         self.log_offset.set(first);
         let lines: Vec<Line> = window(rows.len(), first, inner.height as usize)
-            .map(|i| {
+            .enumerate()
+            .map(|(y, i)| {
                 let r = &rows[i];
+                let row = Rect { y: inner.y + y as u16, height: 1, ..inner };
+                self.hits.borrow_mut().push((row, Hit::Log { seq: r.seq, current: i == cur }));
                 let mut spans = vec![Span::styled(r.at.format("%H:%M:%S ").to_string(), Style::new().fg(p::muted()))];
                 spans.extend(record_spans(r, &s.nodes[r.node].label));
                 let mut line = Line::from(spans);
@@ -683,6 +776,23 @@ impl FlowView {
             .collect();
         frame.render_widget(Paragraph::new(lines), inner);
     }
+}
+
+/// Footer hints laid out in as few rows as fit `width`, two spaces apart after a one-column
+/// margin, as `chrome::hints` draws them.
+fn footer_rows(items: &[(String, Option<KeyCode>)], width: u16) -> Vec<Vec<(String, Option<KeyCode>)>> {
+    let mut rows: Vec<Vec<(String, Option<KeyCode>)>> = vec![];
+    let mut used = 0u16;
+    for (text, code) in items {
+        let w = text.chars().count() as u16 + 2;
+        if rows.is_empty() || used + w > width.saturating_sub(1) {
+            rows.push(vec![]);
+            used = 0;
+        }
+        rows.last_mut().expect("pushed").push((text.clone(), *code));
+        used += w;
+    }
+    rows
 }
 
 /// Columns in declared order, each with its node indices, skipping empty columns.

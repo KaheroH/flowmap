@@ -136,3 +136,63 @@ fn spyglass_chrome_and_latest_problem() {
     assert!(s.lines().next().unwrap().starts_with(" flowmap │ demo │"), "{s}");
     assert!(!s.contains('╭'), "no rounded corners");
 }
+
+/// Where `text` first appears on screen, as (column, row).
+fn find(term: &Terminal<TestBackend>, text: &str) -> (u16, u16) {
+    let s = screen(term);
+    for (y, line) in s.lines().enumerate() {
+        if let Some(i) = line.find(text) {
+            // Byte offset to column: box-drawing characters are several bytes wide.
+            return (line[..i].chars().count() as u16, y as u16);
+        }
+    }
+    panic!("{text} not on screen:\n{s}");
+}
+
+fn tap(view: &mut flowmap::FlowView, (x, y): (u16, u16)) -> bool {
+    use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    view.handle_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: x, row: y, modifiers: KeyModifiers::NONE })
+}
+
+/// The same path as `renders_graph_and_trace`, by taps on a phone-sized screen: a node, a second
+/// tap for its trace, the footer's hints as buttons, and Back to leave.
+#[test]
+fn taps_select_open_and_go_back() {
+    let topo = flowmap::Topology::new("demo")
+        .column("Input").node("ui", "UI loop", &["render::demo::app"])
+        .column("Work").node("api", "API client", &["render::demo::api"]);
+    let (layer, flow) = flowmap::layer(&topo);
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || demo::app::key());
+    let mut view = flowmap::FlowView::new(flow);
+    let mut term = Terminal::new(TestBackend::new(50, 40)).unwrap();
+    let draw = |term: &mut Terminal<TestBackend>, view: &mut flowmap::FlowView| {
+        term.draw(|f| view.render(f, f.area())).unwrap();
+    };
+    draw(&mut term, &mut view);
+    let s = screen(&term);
+    println!("{s}");
+    assert!(s.contains("Esc back"), "the footer wraps, so every hint is on screen at 50 columns");
+
+    // First tap selects the API node, the second opens its latest error's trace.
+    let api = find(&term, "API cl");
+    assert!(tap(&mut view, api));
+    draw(&mut term, &mut view);
+    assert!(tap(&mut view, find(&term, "API cl")));
+    // The trace shows in the logs pane, one Tab-press away on a small screen: it switches there.
+    draw(&mut term, &mut view);
+    let s = screen(&term);
+    println!("{s}");
+    assert!(s.contains("Trace abc123"), "trace pane missing");
+
+    // The footer's `f level` is a button: one tap narrows the logs to debug and above.
+    assert!(tap(&mut view, find(&term, "f level:all")));
+    draw(&mut term, &mut view);
+    assert!(screen(&term).contains("f level:≥DEBUG"));
+
+    // Back closes the trace, then leaves focus on the graph, then asks the host to close.
+    assert!(tap(&mut view, find(&term, "Esc back")));
+    draw(&mut term, &mut view);
+    assert!(tap(&mut view, find(&term, "Esc back")));
+    draw(&mut term, &mut view);
+    assert!(!tap(&mut view, find(&term, "Esc back")), "Back with nothing to back out of is left to the host");
+}
